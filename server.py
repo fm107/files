@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-PuterAI Gateway v3.2 - OpenAI-compatible proxy via Puter's native OpenAI endpoint
+PuterAI Gateway v3.3 - OpenAI-compatible proxy via Puter's native OpenAI endpoint
 Supports:
   - Plain string content  (standard OpenAI / LiteLLM)
   - Array content parts   (Kilo AI / Claude-style multimodal)
   - None / empty content  (tool calls, assistant placeholders)
-  - Streaming responses   (SSE, byte-perfect forwarding)
+  - Streaming responses   (raw byte passthrough)
 
 Auth: Set PUTER_TOKEN env var, OR paste token in /bridge UI.
 Puter token: go to https://puter.com/dashboard and click Copy.
@@ -25,7 +25,7 @@ from pydantic import BaseModel
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="PuterAI Gateway", version="3.2.0")
+app = FastAPI(title="PuterAI Gateway", version="3.3.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -113,6 +113,19 @@ def get_token(request: Request) -> str:
     return _token_store.get("token", "")
 
 
+def build_payload(body: ChatRequest, messages: list, stream: bool) -> dict:
+    payload: dict = {"model": body.model or "claude-sonnet-4-5", "messages": messages}
+    if stream:
+        payload["stream"] = True
+    if body.temperature is not None:
+        payload["temperature"] = body.temperature
+    if body.max_tokens is not None:
+        payload["max_tokens"] = body.max_tokens
+    if body.top_p is not None:
+        payload["top_p"] = body.top_p
+    return payload
+
+
 # ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
@@ -121,7 +134,7 @@ def get_token(request: Request) -> str:
 async def root():
     return {
         "status": "ok",
-        "version": "3.2.0",
+        "version": "3.3.0",
         "message": "PuterAI Gateway running.",
         "token_set": bool(_token_store.get("token")),
         "bridge": "http://localhost:8000/bridge",
@@ -152,30 +165,22 @@ async def chat_completions(request: Request, body: ChatRequest):
     if not token:
         raise HTTPException(
             status_code=401,
-            detail="No Puter token. Open http://localhost:8000/bridge and paste your token from https://puter.com/dashboard",
+            detail="No Puter token. Open http://localhost:8000/bridge and paste your token.",
         )
 
-    model = body.model or "claude-sonnet-4-5"
     messages = build_messages(body.messages)
-    do_stream = body.stream or False
-
     if not messages:
         raise HTTPException(status_code=400, detail="No valid messages after normalization.")
 
-    payload: dict = {"model": model, "messages": messages}
-    if do_stream:
-        payload["stream"] = True
-    if body.temperature is not None:
-        payload["temperature"] = body.temperature
-    if body.max_tokens is not None:
-        payload["max_tokens"] = body.max_tokens
-
-    headers = {
+    do_stream = body.stream or False
+    payload = build_payload(body, messages, do_stream)
+    puter_headers = {
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/json",
     }
 
-    logger.info("-> Puter | model=%s | messages=%d | stream=%s", model, len(messages), do_stream)
+    logger.info("-> Puter | model=%s | messages=%d | stream=%s",
+                payload["model"], len(messages), do_stream)
 
     if do_stream:
         async def stream_gen():
@@ -185,46 +190,29 @@ async def chat_completions(request: Request, body: ChatRequest):
                         "POST",
                         f"{PUTER_BASE_URL}/chat/completions",
                         json=payload,
-                        headers=headers,
+                        headers=puter_headers,
                     ) as resp:
                         if resp.status_code != 200:
-                            body_bytes = await resp.aread()
-                            error_msg = body_bytes.decode()
-                            logger.error("Puter error %d: %s", resp.status_code, error_msg)
-                            error = {"error": {"message": error_msg, "code": resp.status_code}}
-                            yield f"data: {json.dumps(error)}\n\n"
+                            err = await resp.aread()
+                            logger.error("Puter %d: %s", resp.status_code, err.decode())
+                            yield f"data: {json.dumps({'error': {'message': err.decode(), 'code': resp.status_code}})}\n\n"
+                            yield "data: [DONE]\n\n"
                             return
-
-                        # Read raw bytes and forward as-is — preserves exact SSE framing
-                        # that Puter sends so clients (Kilo, LiteLLM, etc.) parse correctly
-                        buffer = ""
-                        async for chunk in resp.aiter_text():
-                            buffer += chunk
-                            # Yield complete SSE messages (terminated by \n\n)
-                            while "\n\n" in buffer:
-                                message, buffer = buffer.split("\n\n", 1)
-                                message = message.strip()
-                                if message:
-                                    yield message + "\n\n"
-
-                        # Flush any remaining buffer
-                        if buffer.strip():
-                            yield buffer.strip() + "\n\n"
-
-                        # Always end with [DONE]
-                        yield "data: [DONE]\n\n"
-
+                        # Pass raw bytes straight through — Puter already sends
+                        # valid OpenAI SSE so zero transformation needed
+                        async for chunk in resp.aiter_raw():
+                            if chunk:
+                                yield chunk
             except Exception as e:
                 logger.error("Stream error: %s", e)
-                error = {"error": {"message": str(e), "code": 500}}
-                yield f"data: {json.dumps(error)}\n\n"
+                yield f"data: {json.dumps({'error': {'message': str(e), 'code': 500}})}\n\n"
                 yield "data: [DONE]\n\n"
 
         return StreamingResponse(
             stream_gen(),
             media_type="text/event-stream",
             headers={
-                "Cache-Control": "no-cache",
+                "Cache-Control": "no-cache, no-transform",
                 "X-Accel-Buffering": "no",
                 "Connection": "keep-alive",
             },
@@ -234,7 +222,7 @@ async def chat_completions(request: Request, body: ChatRequest):
             resp = await client.post(
                 f"{PUTER_BASE_URL}/chat/completions",
                 json=payload,
-                headers=headers,
+                headers=puter_headers,
             )
         if resp.status_code != 200:
             raise HTTPException(status_code=resp.status_code, detail=resp.text)
@@ -272,7 +260,7 @@ BRIDGE_HTML = """
   <div id="status" class="status info">Checking token status...</div>
   <div class="card">
     <b>Step 1:</b> Go to <a href="https://puter.com/dashboard" target="_blank">puter.com/dashboard</a>
-    and click <b>Copy</b> to copy your auth token.<br><br>
+    and copy your auth token.<br><br>
     <b>Step 2:</b> Paste it below and click Save.
     <br><br>
     <input type="password" id="token-input" placeholder="Paste your Puter auth token here..." />
@@ -281,9 +269,9 @@ BRIDGE_HTML = """
     <button onclick="clearToken()" style="background:#6c757d;margin-left:8px">Clear</button>
   </div>
   <div class="card">
-    <b>Or set via environment variable:</b><br>
+    <b>Or set via environment variable (permanent):</b><br>
     <code>set PUTER_TOKEN=your_token_here</code><br>
-    then restart the server — no bridge needed.
+    then restart the server.
   </div>
   <script>
     async function checkStatus() {
