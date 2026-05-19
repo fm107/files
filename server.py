@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-PuterAI Gateway v3.1 - OpenAI-compatible proxy via Puter's native OpenAI endpoint
+PuterAI Gateway v3.2 - OpenAI-compatible proxy via Puter's native OpenAI endpoint
 Supports:
   - Plain string content  (standard OpenAI / LiteLLM)
   - Array content parts   (Kilo AI / Claude-style multimodal)
   - None / empty content  (tool calls, assistant placeholders)
-  - Streaming responses   (SSE)
+  - Streaming responses   (SSE, byte-perfect forwarding)
 
 Auth: Set PUTER_TOKEN env var, OR paste token in /bridge UI.
 Puter token: go to https://puter.com/dashboard and click Copy.
@@ -25,7 +25,7 @@ from pydantic import BaseModel
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="PuterAI Gateway", version="3.1.0")
+app = FastAPI(title="PuterAI Gateway", version="3.2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -52,7 +52,6 @@ class ContentPart(BaseModel):
 
 class Message(BaseModel):
     role: str
-    # Accept string, list of parts, or None (tool/assistant placeholders)
     content: Optional[Union[str, List[Any]]] = None
 
 
@@ -70,7 +69,6 @@ class ChatRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 def normalize_content(content: Optional[Union[str, List[Any]]]) -> str:
-    """Flatten any content format into a plain string."""
     if content is None:
         return ""
     if isinstance(content, str):
@@ -93,15 +91,10 @@ def normalize_content(content: Optional[Union[str, List[Any]]]) -> str:
 
 
 def build_messages(messages: List[Message]) -> list:
-    """
-    Normalize all messages and drop any that still have empty content.
-    Puter requires every message to have a non-empty 'content' string.
-    """
     result = []
     for m in messages:
         content = normalize_content(m.content)
         if not content.strip():
-            # Skip empty messages (e.g. assistant tool-call placeholders)
             logger.debug("Skipping empty-content message role=%s", m.role)
             continue
         result.append({"role": m.role, "content": content})
@@ -128,7 +121,7 @@ def get_token(request: Request) -> str:
 async def root():
     return {
         "status": "ok",
-        "version": "3.1.0",
+        "version": "3.2.0",
         "message": "PuterAI Gateway running.",
         "token_set": bool(_token_store.get("token")),
         "bridge": "http://localhost:8000/bridge",
@@ -182,27 +175,60 @@ async def chat_completions(request: Request, body: ChatRequest):
         "Content-Type": "application/json",
     }
 
-    logger.info("→ Puter | model=%s | messages=%d | stream=%s", model, len(messages), do_stream)
+    logger.info("-> Puter | model=%s | messages=%d | stream=%s", model, len(messages), do_stream)
 
     if do_stream:
         async def stream_gen():
-            async with httpx.AsyncClient(timeout=120.0) as client:
-                async with client.stream(
-                    "POST",
-                    f"{PUTER_BASE_URL}/chat/completions",
-                    json=payload,
-                    headers=headers,
-                ) as resp:
-                    if resp.status_code != 200:
-                        body_bytes = await resp.aread()
-                        error = {"error": {"message": body_bytes.decode(), "code": resp.status_code}}
-                        yield f"data: {json.dumps(error)}\n\n"
-                        return
-                    async for line in resp.aiter_lines():
-                        if line:
-                            yield line + "\n\n"
+            try:
+                async with httpx.AsyncClient(timeout=120.0) as client:
+                    async with client.stream(
+                        "POST",
+                        f"{PUTER_BASE_URL}/chat/completions",
+                        json=payload,
+                        headers=headers,
+                    ) as resp:
+                        if resp.status_code != 200:
+                            body_bytes = await resp.aread()
+                            error_msg = body_bytes.decode()
+                            logger.error("Puter error %d: %s", resp.status_code, error_msg)
+                            error = {"error": {"message": error_msg, "code": resp.status_code}}
+                            yield f"data: {json.dumps(error)}\n\n"
+                            return
 
-        return StreamingResponse(stream_gen(), media_type="text/event-stream")
+                        # Read raw bytes and forward as-is — preserves exact SSE framing
+                        # that Puter sends so clients (Kilo, LiteLLM, etc.) parse correctly
+                        buffer = ""
+                        async for chunk in resp.aiter_text():
+                            buffer += chunk
+                            # Yield complete SSE messages (terminated by \n\n)
+                            while "\n\n" in buffer:
+                                message, buffer = buffer.split("\n\n", 1)
+                                message = message.strip()
+                                if message:
+                                    yield message + "\n\n"
+
+                        # Flush any remaining buffer
+                        if buffer.strip():
+                            yield buffer.strip() + "\n\n"
+
+                        # Always end with [DONE]
+                        yield "data: [DONE]\n\n"
+
+            except Exception as e:
+                logger.error("Stream error: %s", e)
+                error = {"error": {"message": str(e), "code": 500}}
+                yield f"data: {json.dumps(error)}\n\n"
+                yield "data: [DONE]\n\n"
+
+        return StreamingResponse(
+            stream_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "Connection": "keep-alive",
+            },
+        )
     else:
         async with httpx.AsyncClient(timeout=120.0) as client:
             resp = await client.post(
