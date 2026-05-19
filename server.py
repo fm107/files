@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-PuterAI Gateway v3 - OpenAI-compatible proxy via Puter's native OpenAI endpoint
+PuterAI Gateway v3.1 - OpenAI-compatible proxy via Puter's native OpenAI endpoint
 Supports:
   - Plain string content  (standard OpenAI / LiteLLM)
   - Array content parts   (Kilo AI / Claude-style multimodal)
+  - None / empty content  (tool calls, assistant placeholders)
   - Streaming responses   (SSE)
 
 Auth: Set PUTER_TOKEN env var, OR paste token in /bridge UI.
@@ -12,21 +13,19 @@ Puter token: go to https://puter.com/dashboard and click Copy.
 
 import os
 import json
-import time
-import uuid
 import logging
-from typing import Union, List, Optional
+from typing import Union, List, Optional, Any
 
 import httpx
 from fastapi import FastAPI, Request, HTTPException
-from fastapi.responses import StreamingResponse, JSONResponse, HTMLResponse, RedirectResponse
+from fastapi.responses import StreamingResponse, JSONResponse, HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="PuterAI Gateway", version="3.0.0")
+app = FastAPI(title="PuterAI Gateway", version="3.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -38,7 +37,6 @@ app.add_middleware(
 
 PUTER_BASE_URL = "https://api.puter.com/puterai/openai/v1"
 
-# In-memory token store (set via /bridge UI or env var)
 _token_store: dict = {"token": os.environ.get("PUTER_TOKEN", "")}
 
 
@@ -54,7 +52,8 @@ class ContentPart(BaseModel):
 
 class Message(BaseModel):
     role: str
-    content: Union[str, List[ContentPart]]
+    # Accept string, list of parts, or None (tool/assistant placeholders)
+    content: Optional[Union[str, List[Any]]] = None
 
 
 class ChatRequest(BaseModel):
@@ -70,27 +69,46 @@ class ChatRequest(BaseModel):
 # Helpers
 # ---------------------------------------------------------------------------
 
-def normalize_content(content: Union[str, List[ContentPart]]) -> str:
-    """Flatten Kilo-style array content into a plain string."""
+def normalize_content(content: Optional[Union[str, List[Any]]]) -> str:
+    """Flatten any content format into a plain string."""
+    if content is None:
+        return ""
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        return "\n".join(
-            part.text for part in content
-            if isinstance(part, ContentPart) and part.type == "text" and part.text
-        )
-    return str(content or "")
+        parts = []
+        for part in content:
+            if isinstance(part, dict):
+                if part.get("type") == "text":
+                    text = part.get("text", "")
+                    if text:
+                        parts.append(text)
+            elif isinstance(part, ContentPart):
+                if part.type == "text" and part.text:
+                    parts.append(part.text)
+            elif isinstance(part, str) and part:
+                parts.append(part)
+        return "\n".join(parts)
+    return str(content)
 
 
 def build_messages(messages: List[Message]) -> list:
-    return [
-        {"role": m.role, "content": normalize_content(m.content)}
-        for m in messages
-    ]
+    """
+    Normalize all messages and drop any that still have empty content.
+    Puter requires every message to have a non-empty 'content' string.
+    """
+    result = []
+    for m in messages:
+        content = normalize_content(m.content)
+        if not content.strip():
+            # Skip empty messages (e.g. assistant tool-call placeholders)
+            logger.debug("Skipping empty-content message role=%s", m.role)
+            continue
+        result.append({"role": m.role, "content": content})
+    return result
 
 
 def get_token(request: Request) -> str:
-    """Resolve auth token: header > cookie > env var > in-memory store."""
     auth_header = request.headers.get("Authorization", "")
     if auth_header.startswith("Bearer "):
         token = auth_header[7:].strip()
@@ -108,10 +126,13 @@ def get_token(request: Request) -> str:
 
 @app.get("/")
 async def root():
-    return {"status": "ok", "version": "3.0.0",
-            "message": "PuterAI Gateway running.",
-            "token_set": bool(_token_store.get("token")),
-            "bridge": "http://localhost:8000/bridge"}
+    return {
+        "status": "ok",
+        "version": "3.1.0",
+        "message": "PuterAI Gateway running.",
+        "token_set": bool(_token_store.get("token")),
+        "bridge": "http://localhost:8000/bridge",
+    }
 
 
 @app.get("/v1/models")
@@ -138,12 +159,15 @@ async def chat_completions(request: Request, body: ChatRequest):
     if not token:
         raise HTTPException(
             status_code=401,
-            detail="No Puter token. Open http://localhost:8000/bridge and paste your token from https://puter.com/dashboard"
+            detail="No Puter token. Open http://localhost:8000/bridge and paste your token from https://puter.com/dashboard",
         )
 
     model = body.model or "claude-sonnet-4-5"
     messages = build_messages(body.messages)
     do_stream = body.stream or False
+
+    if not messages:
+        raise HTTPException(status_code=400, detail="No valid messages after normalization.")
 
     payload: dict = {"model": model, "messages": messages}
     if do_stream:
@@ -157,6 +181,8 @@ async def chat_completions(request: Request, body: ChatRequest):
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/json",
     }
+
+    logger.info("→ Puter | model=%s | messages=%d | stream=%s", model, len(messages), do_stream)
 
     if do_stream:
         async def stream_gen():
@@ -190,7 +216,7 @@ async def chat_completions(request: Request, body: ChatRequest):
 
 
 # ---------------------------------------------------------------------------
-# Bridge page - paste token here
+# Bridge page
 # ---------------------------------------------------------------------------
 
 BRIDGE_HTML = """
@@ -217,9 +243,7 @@ BRIDGE_HTML = """
 </head>
 <body>
   <h1>PuterAI Gateway Bridge</h1>
-
-  <div id="status" class="status info">No token set yet.</div>
-
+  <div id="status" class="status info">Checking token status...</div>
   <div class="card">
     <b>Step 1:</b> Go to <a href="https://puter.com/dashboard" target="_blank">puter.com/dashboard</a>
     and click <b>Copy</b> to copy your auth token.<br><br>
@@ -230,13 +254,11 @@ BRIDGE_HTML = """
     <button onclick="saveToken()">Save Token</button>
     <button onclick="clearToken()" style="background:#6c757d;margin-left:8px">Clear</button>
   </div>
-
   <div class="card">
     <b>Or set via environment variable:</b><br>
     <code>set PUTER_TOKEN=your_token_here</code><br>
     then restart the server — no bridge needed.
   </div>
-
   <script>
     async function checkStatus() {
       try {
@@ -252,7 +274,6 @@ BRIDGE_HTML = """
         }
       } catch(e) {}
     }
-
     async function saveToken() {
       const token = document.getElementById('token-input').value.trim();
       if (!token) { alert('Please paste your token first.'); return; }
@@ -269,7 +290,6 @@ BRIDGE_HTML = """
         document.getElementById('token-input').value = '';
       }
     }
-
     async function clearToken() {
       await fetch('/set-token', {
         method: 'POST',
@@ -280,7 +300,6 @@ BRIDGE_HTML = """
       document.getElementById('status').className = 'status info';
       document.getElementById('status').textContent = 'Token cleared.';
     }
-
     checkStatus();
   </script>
 </body>
